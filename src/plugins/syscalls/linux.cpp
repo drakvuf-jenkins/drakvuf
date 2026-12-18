@@ -305,6 +305,11 @@ event_response_t linux_syscalls::linux_cb(drakvuf_t drakvuf, drakvuf_trap_info_t
         return VMI_EVENT_RESPONSE_NONE;
 
     auto hook = this->createReturnHook<linux_syscall_data>(info, &linux_syscalls::linux_ret_cb, info->trap->name);
+    if (!hook)
+    {
+        PRINT_DEBUG("[SYSCALLS] Failed to register return hook for %s\n", info->trap->name);
+        return VMI_EVENT_RESPONSE_NONE;
+    }
     auto params = libhook::GetTrapParams<linux_syscall_data>(hook->trap_);
     params->setResultCallParams(drakvuf, info);
 
@@ -358,7 +363,7 @@ bool linux_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf)
         snprintf(syscall_name, sizeof(syscall_name), "__ia32_sys_%s", syscall_defintion->name);
         if (!this->register_hook(syscall_name, syscall_number, syscall_defintion, false))
             check = false;
-        memset(syscall_name, sizeof(char), sizeof(syscall_name));
+        memset(syscall_name, 0, sizeof(syscall_name));
 
         // If only 32bit system we don't have x64 symbols so skip
         if (this->is32bit) continue;
@@ -367,7 +372,7 @@ bool linux_syscalls::trap_syscall_table_entries(drakvuf_t drakvuf)
         snprintf(syscall_name, sizeof(syscall_name), "__x64_sys_%s", syscall_defintion->name);
         if (!this->register_hook(syscall_name, syscall_number, syscall_defintion, true))
             check = false;
-        memset(syscall_name, sizeof(char), sizeof(syscall_name));
+        memset(syscall_name, 0, sizeof(syscall_name));
     }
 
     return check;
