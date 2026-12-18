@@ -277,7 +277,7 @@ bool drakvuf_init(
     return 1;
 
 err:
-    g_slist_free(ignored_processes);
+    /* drakvuf_close() frees drakvuf->ignored_processes, so don't free it here */
     drakvuf_close(drakvuf, 1);
 
     PRINT_DEBUG("libdrakvuf initialization failed\n");
