@@ -181,10 +181,13 @@ event_response_t handle_shellcode(drakvuf_t drakvuf, drakvuf_trap_info_t* info)
             if (!write_shellcode_to_mmap_location(drakvuf, info))
                 return cleanup(drakvuf, info, true);
 
+            // free the current trap before setting up the mmap trap, as
+            // free_bp_trap() resets injector->bp and would drop the pointer
+            // to the newly created trap otherwise
+            free_bp_trap(drakvuf, injector, info->trap);
+
             setup_mmap_trap(drakvuf, info);
             info->regs->rip = injector->virtual_memory_addr;
-
-            free_bp_trap(drakvuf, injector, info->trap);
 
             event = VMI_EVENT_RESPONSE_SET_REGISTERS;
             break;
