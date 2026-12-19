@@ -1698,6 +1698,162 @@ static bool win_parse_mmvad(drakvuf_t drakvuf, addr_t node_addr, addr_t* left_ch
     return true;
 }
 
+static bool read_mmvad_flags(drakvuf_t drakvuf, addr_t node_addr, uint64_t mmvad_core, bool is_win7, uint64_t* flags, uint32_t* flags1)
+{
+    ACCESS_CONTEXT(ctx,
+                   .translate_mechanism = VMI_TM_PROCESS_PID,
+                   .pid = 4
+                  );
+
+    *flags = 0;
+    *flags1 = 0;
+
+    if (is_win7)
+    {
+        ctx.addr = node_addr + drakvuf->offsets[MMVAD_FLAGS];
+        if (vmi_read_64(drakvuf->vmi, &ctx, flags) != VMI_SUCCESS)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        ctx.addr = node_addr + drakvuf->offsets[MMVAD_SHORT_FLAGS];
+        uint32_t flags32 = 0;
+        if (vmi_read_32(drakvuf->vmi, &ctx, &flags32) != VMI_SUCCESS)
+        {
+            return false;
+        }
+        *flags = flags32;
+        ctx.addr = mmvad_core + drakvuf->offsets[MMVAD_SHORT_FLAGS1];
+        if (vmi_read_32(drakvuf->vmi, &ctx, flags1) != VMI_SUCCESS)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool read_mmvad_pool_tag(drakvuf_t drakvuf, addr_t node_addr, int pool_tag_delta, uint32_t* pool_tag)
+{
+    ACCESS_CONTEXT(ctx,
+                   .translate_mechanism = VMI_TM_PROCESS_PID,
+                   .pid = 4
+                  );
+
+    // read Windows' PoolTag which is 12 bytes before the actual object
+    ctx.addr = node_addr - pool_tag_delta;
+    if (vmi_read_32(drakvuf->vmi, &ctx, pool_tag) != VMI_SUCCESS)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+// The _SEGMENT field offsets apply to the segment object read from the
+// control area, not to the control area itself (bug #14).
+static void fill_mmvad_subsection_fields(drakvuf_t drakvuf, addr_t node_addr, mmvad_info_t* mmvad)
+{
+    ACCESS_CONTEXT(ctx,
+                   .translate_mechanism = VMI_TM_PROCESS_PID,
+                   .pid = 4
+                  );
+
+    addr_t subsection;
+    addr_t control_area;
+    addr_t segment;
+    uint32_t ptes;
+    addr_t prototype_pte;
+
+    ctx.addr = node_addr + drakvuf->offsets[MMVAD_SUBSECTION];
+
+    if (vmi_read_addr(drakvuf->vmi, &ctx, &subsection) == VMI_SUCCESS)
+    {
+        ctx.addr = subsection + drakvuf->offsets[SUBSECTION_CONTROL_AREA];
+
+        if (vmi_read_addr(drakvuf->vmi, &ctx, &control_area) == VMI_SUCCESS)
+        {
+            mmvad->file_name_ptr = win_get_file_name_ptr_from_controlarea(drakvuf, control_area);
+
+            ctx.addr = control_area + drakvuf->offsets[CONTROL_AREA_SEGMENT];
+
+            if (vmi_read_addr(drakvuf->vmi, &ctx, &segment) == VMI_SUCCESS)
+            {
+                ctx.addr = segment + drakvuf->offsets[SEGMENT_TOTALNUMBEROFPTES];
+
+                if (vmi_read_32(drakvuf->vmi, &ctx, &ptes) == VMI_SUCCESS)
+                {
+                    mmvad->total_number_of_ptes = ptes;
+                }
+
+                ctx.addr = segment + drakvuf->offsets[SEGMENT_PROTOTYPEPTE];
+
+                if (vmi_read_addr(drakvuf->vmi, &ctx, &prototype_pte) == VMI_SUCCESS)
+                {
+                    mmvad->prototype_pte = prototype_pte;
+                }
+            }
+        }
+    }
+}
+
+static bool read_mmvad_node_fields(drakvuf_t drakvuf, addr_t node_addr, uint64_t mmvad_core, int pool_tag_delta, bool is_win7, mmvad_info_t* mmvad, uint64_t starting_vpn, uint64_t ending_vpn)
+{
+    uint32_t pool_tag;
+    uint64_t flags = 0;
+    uint32_t flags1 = 0;
+
+    if (!read_mmvad_flags(drakvuf, node_addr, mmvad_core, is_win7, &flags, &flags1))
+    {
+        return false;
+    }
+
+    // Windows MMVAD can have multiple types, can be differentiated with pool tags
+    // some types are shorter and don't even contain "Subsection" field
+    if (!read_mmvad_pool_tag(drakvuf, node_addr, pool_tag_delta, &pool_tag))
+    {
+        return false;
+    }
+
+    if (pool_tag == POOL_TAG_VADL || pool_tag == POOL_TAG_VAD || pool_tag == POOL_TAG_VADM)
+    {
+        fill_mmvad_subsection_fields(drakvuf, node_addr, mmvad);
+    }
+
+    mmvad->starting_vpn = starting_vpn;
+    mmvad->ending_vpn = ending_vpn;
+    mmvad->flags = flags;
+    mmvad->flags1 = flags1;
+
+    return true;
+}
+
+static bool get_mmvad_root_node(drakvuf_t drakvuf, addr_t eprocess, bool is_win7, addr_t* node_addr)
+{
+    ACCESS_CONTEXT(ctx,
+                   .translate_mechanism = VMI_TM_PROCESS_PID,
+                   .pid = 4
+                  );
+
+    if (is_win7)
+    {
+        *node_addr = eprocess + drakvuf->offsets[EPROCESS_VADROOT] + drakvuf->offsets[VADROOT_BALANCED_ROOT];
+        return true;
+    }
+
+    ctx.addr = eprocess + drakvuf->offsets[EPROCESS_VADROOT] + drakvuf->offsets[RTL_AVL_TREE_ROOT];
+
+    if (vmi_read_addr(drakvuf->vmi, &ctx, node_addr) != VMI_SUCCESS)
+    {
+        PRINT_DEBUG("MMVAD failed for node addr\n");
+        return false;
+    }
+
+    return true;
+}
+
 bool win_find_mmvad(drakvuf_t drakvuf, addr_t eprocess, addr_t vaddr, mmvad_info_t* out_mmvad)
 {
     int depth = 0;
@@ -1706,27 +1862,10 @@ bool win_find_mmvad(drakvuf_t drakvuf, addr_t eprocess, addr_t vaddr, mmvad_info
 
     int pool_tag_delta = is32bit ? POOL_TAG_SIZE_X86 : POOL_TAG_SIZE_X64;
 
-    ACCESS_CONTEXT(ctx,
-        .translate_mechanism = VMI_TM_PROCESS_PID,
-        .pid = 4
-    );
-
     addr_t node_addr;
 
-    if (is_win7)
-    {
-        node_addr = eprocess + drakvuf->offsets[EPROCESS_VADROOT] + drakvuf->offsets[VADROOT_BALANCED_ROOT];
-    }
-    else
-    {
-        ctx.addr = eprocess + drakvuf->offsets[EPROCESS_VADROOT] + drakvuf->offsets[RTL_AVL_TREE_ROOT];
-
-        if (vmi_read_addr(drakvuf->vmi, &ctx, &node_addr) != VMI_SUCCESS)
-        {
-            PRINT_DEBUG("MMVAD failed for node addr\n");
-            return false;
-        }
-    }
+    if (!get_mmvad_root_node(drakvuf, eprocess, is_win7, &node_addr))
+        return false;
 
     while (node_addr)
     {
@@ -1756,89 +1895,11 @@ bool win_find_mmvad(drakvuf_t drakvuf, addr_t eprocess, addr_t vaddr, mmvad_info
         }
         else if (starting_vpn * VMI_PS_4KB <= vaddr && (ending_vpn + 1) * VMI_PS_4KB > vaddr)
         {
-            uint32_t pool_tag;
-            addr_t subsection;
-            addr_t control_area;
-            addr_t segment;
-            uint32_t ptes;
-            addr_t prototype_pte;
-            uint64_t flags = 0;
-            uint32_t flags1 = 0;
-
             out_mmvad->file_name_ptr = 0;
             out_mmvad->node_addr = node_addr;
 
-            if (is_win7)
-            {
-                ctx.addr = node_addr + drakvuf->offsets[MMVAD_FLAGS];
-                if (vmi_read_64(drakvuf->vmi, &ctx, &flags) != VMI_SUCCESS)
-                {
-                    return false;
-                }
-            }
-            else
-            {
-                ctx.addr = node_addr + drakvuf->offsets[MMVAD_SHORT_FLAGS];
-                uint32_t flags32 = 0;
-                if (vmi_read_32(drakvuf->vmi, &ctx, &flags32) != VMI_SUCCESS)
-                {
-                    return false;
-                }
-                flags = flags32;
-                ctx.addr = mmvad_core + drakvuf->offsets[MMVAD_SHORT_FLAGS1];
-                if (vmi_read_32(drakvuf->vmi, &ctx, &flags1) != VMI_SUCCESS)
-                {
-                    return false;
-                }
-            }
-
-            // read Windows' PoolTag which is 12 bytes before the actual object
-            ctx.addr = node_addr - pool_tag_delta;
-            if (vmi_read_32(drakvuf->vmi, &ctx, &pool_tag) != VMI_SUCCESS)
-            {
+            if (!read_mmvad_node_fields(drakvuf, node_addr, mmvad_core, pool_tag_delta, is_win7, out_mmvad, starting_vpn, ending_vpn))
                 return false;
-            }
-
-            // Windows MMVAD can have multiple types, can be differentiated with pool tags
-            // some types are shorter and don't even contain "Subsection" field
-            if (pool_tag == POOL_TAG_VADL || pool_tag == POOL_TAG_VAD || pool_tag == POOL_TAG_VADM)
-            {
-                ctx.addr = node_addr + drakvuf->offsets[MMVAD_SUBSECTION];
-
-                if (vmi_read_addr(drakvuf->vmi, &ctx, &subsection) == VMI_SUCCESS)
-                {
-                    ctx.addr = subsection + drakvuf->offsets[SUBSECTION_CONTROL_AREA];
-
-                    if (vmi_read_addr(drakvuf->vmi, &ctx, &control_area) == VMI_SUCCESS)
-                    {
-                        out_mmvad->file_name_ptr = win_get_file_name_ptr_from_controlarea(drakvuf, control_area);
-
-                        ctx.addr = control_area + drakvuf->offsets[CONTROL_AREA_SEGMENT];
-
-                        if (vmi_read_addr(drakvuf->vmi, &ctx, &segment) == VMI_SUCCESS)
-                        {
-                            ctx.addr = segment + drakvuf->offsets[SEGMENT_TOTALNUMBEROFPTES];
-
-                            if (vmi_read_32(drakvuf->vmi, &ctx, &ptes) == VMI_SUCCESS)
-                            {
-                                out_mmvad->total_number_of_ptes = ptes;
-                            }
-
-                            ctx.addr = segment + drakvuf->offsets[SEGMENT_PROTOTYPEPTE];
-
-                            if (vmi_read_addr(drakvuf->vmi, &ctx, &prototype_pte) == VMI_SUCCESS)
-                            {
-                                out_mmvad->prototype_pte = prototype_pte;
-                            }
-                        }
-                    }
-                }
-            }
-
-            out_mmvad->starting_vpn = starting_vpn;
-            out_mmvad->ending_vpn = ending_vpn;
-            out_mmvad->flags = flags;
-            out_mmvad->flags1 = flags1;
 
             return true;
         }
