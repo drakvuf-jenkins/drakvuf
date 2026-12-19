@@ -318,18 +318,11 @@ status_t find_offsets_from_ntkr_json(vmi_instance_t vmi, json_object* profile,
 }
 
 /*
- * Retrieves the relevant offsets from the win32k-profile
+ * Retrieves the thread-related offsets from the win32k-profile
  * and stores those in the globally accessible symbol_offsets_struct
  */
-status_t find_offsets_from_win32k_json(vmi_instance_t vmi, json_object* w32k_json)
+static status_t find_w32k_thread_offsets(vmi_instance_t vmi, json_object* w32k_json)
 {
-
-    if (!w32k_json)
-    {
-        fprintf(stderr, "Win32k-JSON was not provided\n");
-        return VMI_FAILURE;
-    }
-
     /* Reads offset to Win32ThreadInfo-struct from beginning of _TEB */
     if (VMI_FAILURE == vmi_get_struct_member_offset_from_json(
             vmi, w32k_json, "_TEB", "Win32ThreadInfo",
@@ -396,6 +389,15 @@ status_t find_offsets_from_win32k_json(vmi_instance_t vmi, json_object* w32k_jso
         return VMI_FAILURE;
     }
 
+    return VMI_SUCCESS;
+}
+
+/*
+ * Retrieves the desktop- and window-related offsets from the win32k-profile
+ * and stores those in the globally accessible symbol_offsets_struct
+ */
+static status_t find_w32k_desktop_offsets(vmi_instance_t vmi, json_object* w32k_json)
+{
     /* Reads offset to pDeskInfo from beginning of tagDESKTOP */
     if (VMI_FAILURE == vmi_get_struct_member_offset_from_json(
             vmi, w32k_json, "tagDESKTOP", "pDeskInfo",
@@ -572,6 +574,28 @@ status_t find_offsets_from_win32k_json(vmi_instance_t vmi, json_object* w32k_jso
         fprintf(stderr, "Error reading offset to atomClassName-field of tagCLS\n");
         return VMI_FAILURE;
     }
+
+    return VMI_SUCCESS;
+}
+
+/*
+ * Retrieves the relevant offsets from the win32k-profile
+ * and stores those in the globally accessible symbol_offsets_struct
+ */
+status_t find_offsets_from_win32k_json(vmi_instance_t vmi, json_object* w32k_json)
+{
+
+    if (!w32k_json)
+    {
+        fprintf(stderr, "Win32k-JSON was not provided\n");
+        return VMI_FAILURE;
+    }
+
+    if (VMI_FAILURE == find_w32k_thread_offsets(vmi, w32k_json))
+        return VMI_FAILURE;
+
+    if (VMI_FAILURE == find_w32k_desktop_offsets(vmi, w32k_json))
+        return VMI_FAILURE;
 
     return VMI_SUCCESS;
 }

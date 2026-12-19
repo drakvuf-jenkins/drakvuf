@@ -137,6 +137,7 @@ private:
     void log(drakvuf_t drakvuf, uint16_t gdi_max_count, uint16_t usr_max_count, char* process_name, vmi_pid_t pid);
     bool read_kernel_addr(drakvuf_t drakvuf, addr_t in_address, vmi_pid_t pid, addr_t* out_address);
     bool read_counter(drakvuf_t drakvuf, addr_t vaddr, vmi_pid_t pid, uint16_t* value);
+    void final_analysis_process(drakvuf_t drakvuf, addr_t process);
 
     event_response_t hook_setwin32process_cb(drakvuf_t drakvuf, drakvuf_trap_info_t* info);
 };

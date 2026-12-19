@@ -270,50 +270,52 @@ spraymon::spraymon(drakvuf_t drakvuf, const spraymon_config* config,
     PRINT_DEBUG("[SPRAYMON]  PLUGIN STARTED\n");
 }
 
+void spraymon::final_analysis_process(drakvuf_t drakvuf, addr_t process)
+{
+    vmi_pid_t pid;
+    uint16_t gdi_max_count = 0;
+    uint16_t usr_max_count = 0;
+    proc_data_t data{};
+
+    if (!drakvuf_get_process_data(drakvuf, process, &data))
+    {
+        PRINT_DEBUG("[SPRAYMON] Failed to get process data.\n");
+        g_free(const_cast<char*>(data.name));
+        return;
+    }
+
+    if (!drakvuf_get_process_pid(drakvuf, process, &pid))
+    {
+        PRINT_DEBUG("[SPRAYMON] Failed to get process pid.\n");
+        g_free(const_cast<char*>(data.name));
+        return;
+    }
+
+    if (!get_counters(drakvuf, process, pid, &gdi_max_count, &usr_max_count))
+    {
+        PRINT_DEBUG("[SPRAYMON] (fail) Process name -> %s\n", data.name);
+        g_free(const_cast<char*>(data.name));
+        return;
+    }
+    log(drakvuf, gdi_max_count, usr_max_count, const_cast<char*>(data.name), data.pid);
+
+    PRINT_DEBUG("[SPRAYMON] Process name -> %s\nGDI count -> %du\nUSER count -> %du\n",
+        data.name, gdi_max_count, usr_max_count);
+
+    g_free(const_cast<char*>(data.name));
+}
+
 bool spraymon::stop_impl()
 {
     if (!this->is_stopping() && do_final_analysis)
     {
         std::vector<addr_t> process_list;
-        vmi_pid_t pid;
-        uint16_t gdi_max_count;
-        uint16_t usr_max_count;
-        proc_data_t data{};
 
         PRINT_DEBUG("[SPRAYMON] Starting final analysis\n");
         drakvuf_enumerate_processes(drakvuf, process_visitor, &process_list);
         for (const auto& process : process_list)
         {
-            gdi_max_count = 0;
-            usr_max_count = 0;
-
-            if (!drakvuf_get_process_data(drakvuf, process, &data))
-            {
-                PRINT_DEBUG("[SPRAYMON] Failed to get process data.\n");
-                g_free(const_cast<char*>(data.name));
-                continue;
-            }
-
-            if (!drakvuf_get_process_pid(drakvuf, process, &pid))
-            {
-                PRINT_DEBUG("[SPRAYMON] Failed to get process pid.\n");
-                g_free(const_cast<char*>(data.name));
-                continue;
-            }
-
-            if (!get_counters(drakvuf, process, pid, &gdi_max_count, &usr_max_count))
-            {
-                PRINT_DEBUG("[SPRAYMON] (fail) Process name -> %s\n", data.name);
-                g_free(const_cast<char*>(data.name));
-                continue;
-            }
-            log(drakvuf, gdi_max_count, usr_max_count, const_cast<char*>(data.name), data.pid);
-
-            PRINT_DEBUG("[SPRAYMON] Process name -> %s\nGDI count -> %du\nUSER count -> %du\n",
-                data.name, gdi_max_count, usr_max_count);
-
-            g_free(const_cast<char*>(data.name));
-
+            final_analysis_process(drakvuf, process);
         }
     }
     return true;
