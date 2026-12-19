@@ -287,102 +287,112 @@ static void read_kiservicelimit(vmi_instance_t vmi, addr_t va, uint32_t* limit)
     }
 }
 
-ssdtmon::ssdtmon(drakvuf_t drakvuf, const ssdtmon_config* config, output_format_t output)
-    : pluginex(drakvuf, output), format{output}, offsets(__OFFSET_MAX)
+void ssdtmon::init_offsets()
 {
-    addr_t kiservicetable_rva = 0;
-    addr_t kiservicelimit_rva = 0;
-    addr_t kernbase = 0;
-
     if (!drakvuf_get_kernel_struct_members_array_rva(drakvuf, offset_names, __OFFSET_MAX, this->offsets.data()))
     {
         PRINT_DEBUG("[SSDTMON] Failed to get kernel struct member offsets\n");
         throw -1;
     }
+}
 
-    if (config->win32k_profile)
+vmi_pid_t ssdtmon::find_gui_process()
+{
+    addr_t gui_process = 0;
+    if (!drakvuf_find_process(drakvuf, ~0, "explorer.exe", &gui_process))
     {
-        addr_t gui_process = 0;
-        if (!drakvuf_find_process(drakvuf, ~0, "explorer.exe", &gui_process))
+        PRINT_DEBUG("[SSDTMON] Failed to find EPROCESS of \"explorer.exe\"\n");
+        throw -1;
+    }
+
+    vmi_pid_t gui_pid = 0;
+    if (!drakvuf_get_process_pid(drakvuf, gui_process, &gui_pid))
+    {
+        PRINT_DEBUG("[SSDTMON] Failed to get PID of \"explorer.exe\"\n");
+        throw -1;
+    }
+
+    return gui_pid;
+}
+
+void ssdtmon::setup_win32k_profile(const ssdtmon_config* config, vmi_pid_t gui_pid)
+{
+    std::unique_ptr<json_object, decltype(&json_object_put)> profile_json(
+        json_object_from_file(config->win32k_profile), json_object_put);
+    if (!profile_json)
+    {
+        PRINT_DEBUG("[SSDTMOD] Failed to load JSON debug info for win32k.sys\n");
+        throw -1;
+    }
+
+    addr_t w32pst_rva = 0;
+    if (!json_get_symbol_rva(drakvuf, profile_json.get(), "W32pServiceTable", &w32pst_rva))
+    {
+        PRINT_DEBUG("[SSDTMON] Failed to get RVA of win32k!W32pServiceTable\n");
+        throw -1;
+    }
+
+    addr_t w32psl_rva = 0;
+    if (!json_get_symbol_rva(drakvuf, profile_json.get(), "W32pServiceLimit", &w32psl_rva))
+    {
+        PRINT_DEBUG("[SSDTMON] Failed to get RVA of win32k!W32pServiceLimit\n");
+        throw -1;
+    }
+
+    addr_t w32k_base = 0;
+    // Locate Win32k.sys base address
+    if (!get_driver_base(drakvuf, this, "win32k.sys", &w32k_base))
+    {
+        PRINT_DEBUG("[SSDTMON] Failed to find win32k.sys in PsLoadedModuleList\n");
+        throw -1;
+    }
+
+    hook_w32p_ssdt_shadow(gui_pid, w32k_base, w32pst_rva, w32psl_rva);
+}
+
+void ssdtmon::hook_w32p_ssdt_shadow(vmi_pid_t gui_pid, addr_t w32k_base, addr_t w32pst_rva, addr_t w32psl_rva)
+{
+    // Read ssdt shadow size
+    vmi_lock_guard vmi(drakvuf);
+    uint32_t w32pservicelimit;
+    if (VMI_SUCCESS != vmi_read_32_va(vmi, w32k_base + w32psl_rva, gui_pid, &w32pservicelimit))
+    {
+        PRINT_DEBUG("[SSDTMON] Failed to read W32pServiceLimit\n");
+        throw -1;
+    }
+
+    size_t servicetable_len = sizeof(uint32_t) * w32pservicelimit;
+    size_t n_pages = (servicetable_len + VMI_PS_4KB - 1) / VMI_PS_4KB;
+
+    for (size_t page = 0; page != n_pages; ++page)
+    {
+        // NOTE: We use vmi_translate_uv2p instead of vmi_translate_kv2p because Win32k.sys mapping is not present
+        // in system process, only in process with GUI dependencies, hence we use explorer.exe as a pid.
+        addr_t page_addr = w32k_base + w32pst_rva + page * VMI_PS_4KB;
+        size_t page_payload_len = std::min<size_t>(servicetable_len - page * VMI_PS_4KB, VMI_PS_4KB);
+
+        addr_t page_paddr;
+        if (VMI_SUCCESS != vmi_translate_uv2p(vmi, page_addr, gui_pid, &page_paddr))
         {
-            PRINT_DEBUG("[SSDTMON] Failed to find EPROCESS of \"explorer.exe\"\n");
+            PRINT_DEBUG("[SSDTMON] Failed to translate page %zu of win32k!W32pServiceTable to physical address\n", page);
             throw -1;
         }
 
-        vmi_pid_t gui_pid = 0;
-        if (!drakvuf_get_process_pid(drakvuf, gui_process, &gui_pid))
+        this->ssdt_traps.push_back(register_mem_hook(write_cb, page_paddr));
+        this->w32p_ssdt.emplace_back(page_paddr, page_payload_len);
+
+        if (page == 0)
         {
-            PRINT_DEBUG("[SSDTMON] Failed to get PID of \"explorer.exe\"\n");
-            throw -1;
-        }
-
-        std::unique_ptr<json_object, decltype(&json_object_put)> profile_json(
-            json_object_from_file(config->win32k_profile), json_object_put);
-        if (!profile_json)
-        {
-            PRINT_DEBUG("[SSDTMOD] Failed to load JSON debug info for win32k.sys\n");
-            throw -1;
-        }
-
-        addr_t w32pst_rva = 0;
-        if (!json_get_symbol_rva(drakvuf, profile_json.get(), "W32pServiceTable", &w32pst_rva))
-        {
-            PRINT_DEBUG("[SSDTMON] Failed to get RVA of win32k!W32pServiceTable\n");
-            throw -1;
-        }
-
-        addr_t w32psl_rva = 0;
-        if (!json_get_symbol_rva(drakvuf, profile_json.get(), "W32pServiceLimit", &w32psl_rva))
-        {
-            PRINT_DEBUG("[SSDTMON] Failed to get RVA of win32k!W32pServiceLimit\n");
-            throw -1;
-        }
-
-        {
-            addr_t w32k_base = 0;
-            // Locate Win32k.sys base address
-            if (!get_driver_base(drakvuf, this, "win32k.sys", &w32k_base))
-            {
-                PRINT_DEBUG("[SSDTMON] Failed to find win32k.sys in PsLoadedModuleList\n");
-                throw -1;
-            }
-            // Read ssdt shadow size
-            vmi_lock_guard vmi(drakvuf);
-            uint32_t w32pservicelimit;
-            if (VMI_SUCCESS != vmi_read_32_va(vmi, w32k_base + w32psl_rva, gui_pid, &w32pservicelimit))
-            {
-                PRINT_DEBUG("[SSDTMON] Failed to read W32pServiceLimit\n");
-                throw -1;
-            }
-
-            size_t servicetable_len = sizeof(uint32_t) * w32pservicelimit;
-            size_t n_pages = (servicetable_len + VMI_PS_4KB - 1) / VMI_PS_4KB;
-
-            for (size_t page = 0; page != n_pages; ++page)
-            {
-                // NOTE: We use vmi_translate_uv2p instead of vmi_translate_kv2p because Win32k.sys mapping is not present
-                // in system process, only in process with GUI dependencies, hence we use explorer.exe as a pid.
-                addr_t page_addr = w32k_base + w32pst_rva + page * VMI_PS_4KB;
-                size_t page_payload_len = std::min<size_t>(servicetable_len - page * VMI_PS_4KB, VMI_PS_4KB);
-
-                addr_t page_paddr;
-                if (VMI_SUCCESS != vmi_translate_uv2p(vmi, page_addr, gui_pid, &page_paddr))
-                {
-                    PRINT_DEBUG("[SSDTMON] Failed to translate page %zu of win32k!W32pServiceTable to physical address\n", page);
-                    throw -1;
-                }
-
-                this->ssdt_traps.push_back(register_mem_hook(write_cb, page_paddr));
-                this->w32p_ssdt.emplace_back(page_paddr, page_payload_len);
-
-                if (page == 0)
-                {
-                    PRINT_DEBUG("[SSDTMON] SSDT shadow is at 0x%lx. Number of syscalls: %u. Size: %zu\n",
-                        page_paddr, w32pservicelimit, servicetable_len);
-                }
-            }
+            PRINT_DEBUG("[SSDTMON] SSDT shadow is at 0x%lx. Number of syscalls: %u. Size: %zu\n",
+                page_paddr, w32pservicelimit, servicetable_len);
         }
     }
+}
+
+void ssdtmon::init_kernel_ssdt()
+{
+    addr_t kiservicetable_rva = 0;
+    addr_t kiservicelimit_rva = 0;
 
     if ( !drakvuf_get_kernel_symbol_rva(drakvuf, "KiServiceTable", &kiservicetable_rva) )
     {
@@ -395,7 +405,7 @@ ssdtmon::ssdtmon(drakvuf_t drakvuf, const ssdtmon_config* config, output_format_
         throw -1;
     }
 
-    kernbase = drakvuf_get_kernel_base(drakvuf);
+    addr_t kernbase = drakvuf_get_kernel_base(drakvuf);
     if ( !kernbase )
     {
         PRINT_DEBUG("SSDT plugin can't find kernel base address\n");
@@ -425,6 +435,20 @@ ssdtmon::ssdtmon(drakvuf_t drakvuf, const ssdtmon_config* config, output_format_
         sizeof(uint32_t)*this->kiservicelimit);
 
     this->ssdt_traps.push_back(register_mem_hook(write_cb, kiservicetable));
+}
+
+ssdtmon::ssdtmon(drakvuf_t drakvuf, const ssdtmon_config* config, output_format_t output)
+    : pluginex(drakvuf, output), format{output}, offsets(__OFFSET_MAX)
+{
+    init_offsets();
+
+    if (config->win32k_profile)
+    {
+        vmi_pid_t gui_pid = find_gui_process();
+        setup_win32k_profile(config, gui_pid);
+    }
+
+    init_kernel_ssdt();
 
     addr_t sdt_rva, sdt_shadow_rva;
 

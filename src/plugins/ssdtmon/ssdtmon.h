@@ -117,6 +117,12 @@ class ssdtmon: public pluginex
 private:
     std::unique_ptr<libhook::ManualHook> register_mem_hook(hook_cb_t callback, addr_t pa);
 
+    void init_offsets();
+    vmi_pid_t find_gui_process();
+    void setup_win32k_profile(const ssdtmon_config* config, vmi_pid_t gui_pid);
+    void hook_w32p_ssdt_shadow(vmi_pid_t gui_pid, addr_t w32k_base, addr_t w32pst_rva, addr_t w32psl_rva);
+    void init_kernel_ssdt();
+
 public:
     output_format_t format;
 

@@ -587,6 +587,63 @@ dkommon::~dkommon()
     delete[] offsets;
 }
 
+void dkommon::report_hidden_processes(const std::set<vmi_pid_t>& gone_processes)
+{
+    for (vmi_pid_t pid : gone_processes)
+    {
+        if (std::find(this->live_processes.begin(), this->live_processes.end(), pid) == this->live_processes.end())
+        {
+            print_hidden_process_information(drakvuf, nullptr, this, pid);
+        }
+    }
+}
+
+void dkommon::report_hidden_drivers()
+{
+    // Check hidden drivers
+    //
+    auto temp_drivers = enumerate_drivers(this, drakvuf);
+    for (const auto& drvname : this->loaded_drivers)
+    {
+        if (std::find(temp_drivers.begin(), temp_drivers.end(), drvname) == temp_drivers.end())
+            print_driver_information(drakvuf, nullptr, this->format, "Hidden Driver", drvname.c_str());
+    }
+}
+
+void dkommon::report_hidden_services()
+{
+    // Check hidden services
+    //
+    vmi_lock_guard vmi(drakvuf);
+    if (!loaded_services.empty() && srv_offsets.find(this->winver) != srv_offsets.end())
+    {
+        auto temp_services = enumerate_services(vmi);
+        auto [name_off, next_off] = srv_offsets.at(this->winver);
+        for (auto srv : loaded_services)
+        {
+            if (temp_services.find(srv) == temp_services.end())
+            {
+                // Get service name.
+                addr_t name_va;
+                if (VMI_SUCCESS != vmi_read_addr_va(vmi, srv + name_off, srv_pid, &name_va))
+                    continue;
+                ACCESS_CONTEXT(ctx,
+                    .translate_mechanism = VMI_TM_PROCESS_PID,
+                    .pid = srv_pid,
+                    .addr = name_va);
+                auto name = drakvuf_read_wchar_string(drakvuf, &ctx);
+                if (name)
+                {
+                    print_driver_information(drakvuf, nullptr, this->format, "Hidden Service", (const char*)name->contents);
+                    vmi_free_unicode_str(name);
+                }
+                else
+                    print_driver_information(drakvuf, nullptr, this->format, "Hidden Service", "<Anonymous>");
+            }
+        }
+    }
+}
+
 bool dkommon::stop_impl()
 {
     if (!is_stopping())
@@ -595,52 +652,9 @@ bool dkommon::stop_impl()
         this->live_processes.clear();
         drakvuf_enumerate_processes(drakvuf, process_visitor, static_cast<void*>(this));
 
-        for (vmi_pid_t pid : temp_processes)
-        {
-            if (std::find(this->live_processes.begin(), this->live_processes.end(), pid) == this->live_processes.end())
-            {
-                print_hidden_process_information(drakvuf, nullptr, this, pid);
-            }
-        }
-
-        // Check hidden drivers
-        //
-        auto temp_drivers = enumerate_drivers(this, drakvuf);
-        for (const auto& drvname : this->loaded_drivers)
-        {
-            if (std::find(temp_drivers.begin(), temp_drivers.end(), drvname) == temp_drivers.end())
-                print_driver_information(drakvuf, nullptr, this->format, "Hidden Driver", drvname.c_str());
-        }
-        // Check hidden services
-        //
-        vmi_lock_guard vmi(drakvuf);
-        if (!loaded_services.empty() && srv_offsets.find(this->winver) != srv_offsets.end())
-        {
-            auto temp_services = enumerate_services(vmi);
-            auto [name_off, next_off] = srv_offsets.at(this->winver);
-            for (auto srv : loaded_services)
-            {
-                if (temp_services.find(srv) == temp_services.end())
-                {
-                    // Get service name.
-                    addr_t name_va;
-                    if (VMI_SUCCESS != vmi_read_addr_va(vmi, srv + name_off, srv_pid, &name_va))
-                        continue;
-                    ACCESS_CONTEXT(ctx,
-                        .translate_mechanism = VMI_TM_PROCESS_PID,
-                        .pid = srv_pid,
-                        .addr = name_va);
-                    auto name = drakvuf_read_wchar_string(drakvuf, &ctx);
-                    if (name)
-                    {
-                        print_driver_information(drakvuf, nullptr, this->format, "Hidden Service", (const char*)name->contents);
-                        vmi_free_unicode_str(name);
-                    }
-                    else
-                        print_driver_information(drakvuf, nullptr, this->format, "Hidden Service", "<Anonymous>");
-                }
-            }
-        }
+        report_hidden_processes(temp_processes);
+        report_hidden_drivers();
+        report_hidden_services();
     }
     return pluginex::stop_impl();
 }

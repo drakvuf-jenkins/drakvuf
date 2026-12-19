@@ -117,6 +117,11 @@ struct dkommon_config
 
 class dkommon: public pluginex
 {
+private:
+    void report_hidden_processes(const std::set<vmi_pid_t>& gone_processes);
+    void report_hidden_drivers();
+    void report_hidden_services();
+
 public:
     const output_format_t format;
     size_t* offsets;
